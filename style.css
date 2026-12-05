@@ -19,7 +19,7 @@ a:hover { text-decoration-thickness: .13em; }
 .button.secondary { background: transparent; color: var(--green); }
 .button:hover { text-decoration: underline; }
 .numbers { display: flex; flex-wrap: wrap; gap: .7rem; margin: 1.4rem 0; }
-.numbers > div { flex: 1 1 8rem; padding: .8rem 1rem; background: white; border: 1px solid var(--line); border-radius: 7px; }
+.numbers > div { flex: 1 1 8rem; display: grid; align-content: space-between; padding: .8rem 1rem; background: white; border: 1px solid var(--line); border-radius: 7px; }
 dt { font-size: .82rem; font-weight: 650; color: var(--muted); }
 dd { margin: .35rem 0 0; font: 600 1.35rem/1.12 Georgia, serif; white-space: nowrap; }
 .table { overflow-x: auto; border: 1px solid var(--line); border-radius: 7px; background: #fff; }
@@ -27,7 +27,8 @@ table { width: 100%; border-collapse: collapse; text-align: left; font-size: .9r
 td, th { padding: .58rem .72rem; border-bottom: 1px solid var(--line); vertical-align: top; }
 thead { background: #ebefe7; white-space: nowrap; }
 tbody tr:last-child td, tbody tr:last-child th { border-bottom: 0; }
-tbody tr:target { background: #ffebb4; }
+tbody tr:target { background: #ffebb4; scroll-margin-top: 5rem; }
+.amount { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .ref { min-width: 14rem; max-width: 28rem; overflow-wrap: anywhere; font-size: .8rem; }
 code { overflow-wrap: anywhere; }
 .badge { display: inline-block; border-radius: 1em; color: #174432; background: #e1f1e8; font-size: .78rem; font-weight: 650; padding: .18rem .65rem; }
@@ -45,5 +46,7 @@ summary { cursor: pointer; padding: .6rem 0; }
 button { cursor: pointer; font: inherit; }
 label { display: block; font-weight: 650; }
 textarea { width: min(100%, 42rem); display: block; margin: .35rem 0 .65rem; padding: .5rem; font: inherit; border: 1px solid #879589; border-radius: 5px; }
+.decision-controls { display: flex; gap: 0 1rem; flex-wrap: wrap; align-items: center; }
+.decision-controls .actions { margin-bottom: .3rem; }
 .review-note { display: inline-block; max-width: 22ch; overflow-wrap: anywhere; }
 footer { font-size: .85rem; padding: 1.8rem 0; }

@@ -78,8 +78,8 @@ def item_table(items, ledger, activity=False):
             refs += "".join("<br>Activity: " + source(a.ref) for a in ledger.activity[i.id])
         rows.append(f"""<tr><td>{h(i.created)}</td><td>{h(i.available.date())}</td>
 <td><strong>{h(i.category.title())}</strong><br>{h(i.description)}<br><code>{h(i.id)}</code></td>
-<td>{money(i.gross, h(i.currency))}</td><td>{money(i.fee, h(i.currency))}</td>
-<td>{money(i.net, h(i.currency))}</td><td class="ref">{refs}</td></tr>""")
+<td class="amount">{money(i.gross, h(i.currency))}</td><td class="amount">{money(i.fee, h(i.currency))}</td>
+<td class="amount">{money(i.net, h(i.currency))}</td><td class="ref">{refs}</td></tr>""")
     return ("""<div class="table"><table><thead><tr><th>Created (UTC)</th><th>Available (UTC)</th>
 <th>Stripe item</th><th>Gross</th><th>Fee</th><th>Net</th><th>Source evidence</th></tr></thead><tbody>"""
             + "".join(rows) + "</tbody></table></div>")
@@ -98,13 +98,13 @@ def reviewer_form(bank_id, decision, token, error=""):
     current = decision.status.title() or "Not reviewed"
     notice = f'<p class="badge warn" role="alert">{h(error)}</p>' if error else ""
     return f"""<section class="panel" id="decision"><h2>Reviewer decision</h2>
-<p><strong>{current}</strong> · Saved locally. This does not change the bank match or source data.</p>{notice}
+<p><strong>{current}</strong> · Decisions are saved on this device, separately from the calculated match.</p>{notice}
 <form action="/decision" method="post">
 <input type="hidden" name="id" value="{h(bank_id)}"><input type="hidden" name="token" value="{h(token)}">
 <label for="note">Reviewer note <span class="muted">(required to flag)</span></label>
-<textarea id="note" name="note" rows="2" maxlength="1000">{h(decision.note)}</textarea>
+<div class="decision-controls"><textarea id="note" name="note" rows="2" maxlength="1000">{h(decision.note)}</textarea>
 <div class="actions"><button class="button" name="status" value="approved">Approve</button>
-<button class="button secondary" name="status" value="flagged">Flag for review</button></div></form></section>"""
+<button class="button secondary" name="status" value="flagged">Flag for review</button></div></div></form></section>"""
 
 
 def review_page(review, ledger, decision, token, messages, error=""):
