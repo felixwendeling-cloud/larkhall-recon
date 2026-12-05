@@ -1,11 +1,14 @@
 import argparse
 import csv
+from hmac import compare_digest
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from secrets import token_urlsafe
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from reconcile import OPEN_BANK_ID, TOM_FILE, WORKED_BANK_ID, load, read_rows
+from review_state import Decision, ReviewStore
 
 
 ROOT = Path(__file__).resolve().parent
@@ -84,7 +87,20 @@ def tom_card(review):
 <code>W2 Sales!E6</code> and <code>W5 Queries!F5</code></p></aside>"""
 
 
-def review_page(review, ledger):
+def reviewer_form(bank_id, decision, token, error=""):
+    current = decision.status.title() or "Not reviewed"
+    notice = f'<p class="badge warn" role="alert">{h(error)}</p>' if error else ""
+    return f"""<section class="panel" id="decision"><h2>Reviewer decision</h2>
+<p><strong>{current}</strong> · Saved locally. This does not change the bank match or source data.</p>{notice}
+<form action="/decision" method="post">
+<input type="hidden" name="id" value="{h(bank_id)}"><input type="hidden" name="token" value="{h(token)}">
+<label for="note">Reviewer note <span class="muted">(required to flag)</span></label>
+<textarea id="note" name="note" rows="2" maxlength="1000">{h(decision.note)}</textarea>
+<div class="actions"><button class="button" name="status" value="approved">Approve</button>
+<button class="button secondary" name="status" value="flagged">Flag for review</button></div></form></section>"""
+
+
+def review_page(review, ledger, decision, token, error=""):
     bank = review.bank
     issues = ('<aside class="callout alert"><strong>Needs a reviewer</strong><ul>'
               + "".join(f"<li>{h(issue)}</li>" for issue in review.issues) + "</ul></aside>"
@@ -107,10 +123,10 @@ The activity export is supporting evidence and is not added to the payout total.
 <h1>Deposit on {bank.day:%d %B %Y}</h1>{badge(review.status)}
 <div class="panel"><p><strong>Bank credit:</strong> {h(bank.description)} · <code>{h(bank.id)}</code><br>{source(bank.ref)}</p>
 <p><strong>Stripe payout:</strong> <code>{payout}</code></p>{breakdown(review)}</div>
-{issues}{tom}{items}{alternatives}""")
+{issues}{tom}{reviewer_form(bank.id, decision, token, error)}{items}{alternatives}""")
 
 
-def dashboard(ledger):
+def dashboard(ledger, decisions):
     groups = []
     for period, label in (("clients", "Open quarter · Sep–Nov 2026"), ("worked-examples", "Worked quarter · Jun–Aug 2026")):
         rows = []
@@ -119,12 +135,15 @@ def dashboard(ledger):
             if not b.ref.file.startswith(period + "/"):
                 continue
             payout = h(review.items[0].payout) if review.items else "—"
+            decision = decisions.get(b.id, Decision())
             rows.append(f"""<tr><td><a href="/review?id={h(b.id)}">{b.day:%d %b %Y}</a>
 <br><code>{h(b.id)}</code></td><td>{money(b.credit)}</td><td><code>{payout}</code></td>
 <td>{money(review.difference) if review.difference is not None else "—"}</td>
-<td>{badge(review.status)}</td><td class="ref">{source(b.ref)}</td></tr>""")
+<td>{badge(review.status)}</td><td><a href="/review?id={h(b.id)}#decision">{h(decision.status.title() or 'Not reviewed')}</a>
+{'<br><span class="review-note">'+h(decision.note)+'</span>' if decision.note else ''}</td>
+<td class="ref">{source(b.ref)}</td></tr>""")
         groups.append(f"""<h2>{label}</h2><div class="table"><table><thead><tr><th>Bank date / ID</th>
-<th>Bank credit</th><th>Stripe payout</th><th>Difference</th><th>Status</th><th>Bank source</th></tr>
+<th>Bank credit</th><th>Stripe payout</th><th>Difference</th><th>Match status</th><th>Reviewer</th><th>Bank source</th></tr>
 </thead><tbody>{''.join(rows)}</tbody></table></div>""")
     warnings = "".join("<li>" + h(warning) + "</li>" for warning in ledger.errors)
     warnings = f'<aside class="callout alert"><strong>Input warnings</strong><ul>{warnings}</ul></aside>' if warnings else ""
@@ -178,11 +197,13 @@ def evidence_page(filename, encoding):
 <div class="table"><table><thead><tr><th>Row</th>{headers or ''}</tr></thead><tbody>{''.join(body)}</tbody></table></div>""")
 
 
-def handler_for(ledger):
+def handler_for(ledger, store):
+    token = token_urlsafe(32)
+
     class Handler(BaseHTTPRequestHandler):
-        def respond(self, body, content_type="text/html; charset=utf-8", attachment=None):
+        def respond(self, body, content_type="text/html; charset=utf-8", attachment=None, status=200):
             data = body.encode("utf-8") if isinstance(body, str) else body
-            self.send_response(200)
+            self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("X-Content-Type-Options", "nosniff")
@@ -191,13 +212,45 @@ def handler_for(ledger):
             self.end_headers()
             self.wfile.write(data)
 
+        def do_POST(self):
+            if self.path != "/decision":
+                self.send_error(404)
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 16000:
+                    raise ValueError
+                fields = parse_qs(self.rfile.read(length).decode(), keep_blank_values=True, max_num_fields=8)
+                submitted = fields.get("token", [""])[0]
+            except ValueError:
+                self.send_error(400)
+                return
+            if not compare_digest(token.encode(), submitted.encode()):
+                self.send_error(403)
+                return
+            ident = fields.get("id", [""])[0]
+            review = ledger.reviews.get(ident)
+            if not review:
+                self.send_error(404)
+                return
+            status, note = (fields.get(name, [""])[0] for name in ("status", "note"))
+            try:
+                store.save(ident, status, note)
+            except ValueError as exc:
+                decision = store.snapshot().get(ident, Decision())
+                self.respond(review_page(review, ledger, decision, token, str(exc)), status=400)
+                return
+            self.send_response(303)
+            self.send_header("Location", "/review?" + urlencode({"id": ident}) + "#decision")
+            self.end_headers()
+
         def do_GET(self):
             url = urlsplit(self.path)
             query = parse_qs(url.query)
             if url.path == "/":
-                self.respond(dashboard(ledger))
+                self.respond(dashboard(ledger, store.snapshot()))
             elif url.path == "/review" and (review := ledger.reviews.get(query.get("id", [""])[0])):
-                self.respond(review_page(review, ledger))
+                self.respond(review_page(review, ledger, store.snapshot().get(review.bank.id, Decision()), token))
             elif url.path == "/pending":
                 self.respond(pending_page(ledger))
             elif url.path == "/style.css":
@@ -226,7 +279,8 @@ def main():
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
     ledger = load(PACK)
-    with ThreadingHTTPServer((args.host, args.port), handler_for(ledger)) as server:
+    store = ReviewStore(ROOT / "review_state.json")
+    with ThreadingHTTPServer((args.host, args.port), handler_for(ledger, store)) as server:
         print(f"Larkhall Close: http://{args.host}:{args.port}", flush=True)
         try:
             server.serve_forever()

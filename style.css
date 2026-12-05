@@ -37,4 +37,9 @@ code { overflow-wrap: anywhere; }
 .alert { background: #fff2d4; border-color: #e5c67c; }
 .muted, footer { color: var(--muted); }
 summary { cursor: pointer; padding: .6rem 0; }
+.panel h2 { margin-top: 0; }
+button { cursor: pointer; font: inherit; }
+label { display: block; font-weight: 650; }
+textarea { width: min(100%, 42rem); display: block; margin: .35rem 0 .65rem; padding: .5rem; font: inherit; border: 1px solid #879589; border-radius: 5px; }
+.review-note { display: inline-block; max-width: 22ch; overflow-wrap: anywhere; }
 footer { font-size: .85rem; padding: 1.8rem 0; }

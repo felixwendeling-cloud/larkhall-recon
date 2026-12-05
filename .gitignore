@@ -1,2 +1,4 @@
 __pycache__/
 *.pyc
+/review_state.json
+/review_state.tmp
