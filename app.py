@@ -7,6 +7,7 @@ from pathlib import Path
 from secrets import token_urlsafe
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+from export_review import export_csv
 from incoming import load_incoming, related_messages, review_ids
 from reconcile import OPEN_BANK_ID, TOM_FILE, WORKED_BANK_ID, load, read_rows
 from review_state import Decision, ReviewStore
@@ -164,7 +165,8 @@ def dashboard(ledger, decisions, messages):
 <h1>Stripe payout reconciliation</h1><p class="intro">Trace a Thameside bank deposit back to its individual Stripe sales, refunds and fees. Open a date to see exactly which rows explain the credit.</p>
 <p class="actions"><a class="button" href="/review?id={WORKED_BANK_ID}">1 · Check Tom’s 3 July example</a>
 <a class="button secondary" href="/review?id={OPEN_BANK_ID}">2 · Review the 16 October deposit</a>
-<a class="button secondary" href="/this-week">This week’s evidence ({len(messages)})</a></p>
+<a class="button secondary" href="/this-week">This week’s evidence ({len(messages)})</a>
+<a class="button secondary" href="/export.csv">Download review CSV</a></p>
 <dl class="numbers"><div><dt>Bank deposits</dt><dd>{len(ledger.reviews)}</dd></div>
 <div><dt>Reconciled</dt><dd>{matched}</dd></div><div><dt>Deposits needing review</dt><dd>{len(ledger.reviews)-matched}</dd></div>
 <div><dt>Stripe activity without a payout</dt><dd><a href="/pending">{len(ledger.pending)} rows</a></dd></div>
@@ -317,6 +319,9 @@ def handler_for(ledger, store, messages, incoming_errors):
                 self.respond(pending_page(ledger, messages))
             elif url.path == "/this-week":
                 self.respond(incoming_page(ledger, messages, incoming_errors))
+            elif url.path == "/export.csv":
+                self.respond(export_csv(ledger, store.snapshot(), messages), "text/csv; charset=utf-8",
+                             "larkhall-payout-review.csv")
             elif url.path == "/message-source" and (filename := query.get("file", [""])[0]) in message_files:
                 self.respond(message_source_page(filename))
             elif url.path == "/style.css":
