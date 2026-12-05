@@ -1,0 +1,238 @@
+import argparse
+import csv
+from html import escape
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+from reconcile import OPEN_BANK_ID, TOM_FILE, WORKED_BANK_ID, load, read_rows
+
+
+ROOT = Path(__file__).resolve().parent
+PACK = ROOT / "pack"
+
+
+def h(value):
+    return escape(str(value))
+
+
+def money(value, currency="GBP"):
+    if value is None:
+        return "Not available"
+    symbol = "£" if currency == "GBP" else currency + " "
+    return f"{'−' if value < 0 else ''}{symbol}{abs(value):,.2f}"
+
+
+def source(ref):
+    url = "/source?" + urlencode({"file": ref.file}) + f"#row-{ref.row}"
+    return f'<a href="{h(url)}">{h(ref.file)} · row {ref.row}</a>'
+
+
+def page(title, content):
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{h(title)} · Larkhall Close</title><link rel="stylesheet" href="/style.css"></head>
+<body><header><div class="wrap"><a class="brand" href="/">Keane &amp; Keith <span> / Close</span></a>
+<span class="header-label">FIONA’S REVIEW DESK</span></div></header><main class="wrap">{content}</main>
+<footer class="wrap">Keane &amp; Keith synthetic data, Alfrd ·
+<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a> · Draft review, not a filing</footer></body></html>"""
+
+
+def badge(status):
+    return f'<span class="badge{" warn" if status != "Reconciled" else ""}">{h(status)}</span>'
+
+
+def breakdown(review):
+    if not review.items:
+        return f'<p>Unverified bank credit: <strong>{money(review.bank.credit)}</strong>. No supported difference can be calculated.</p>'
+    if not review.currency:
+        return "<p>Mixed currency. Inspect the rows below rather than summing across currencies.</p>"
+    currency = review.currency
+    cells = (
+        ("Sales", money(review.gross("charge"), currency)),
+        ("Refunds", money(review.gross("refund"), currency)),
+        ("Disputes", money(review.gross("dispute"), currency)),
+        ("Fees deducted", money(-review.fees, currency)),
+        ("Stripe net", money(review.net, currency)),
+        ("Bank credit", money(review.bank.credit)),
+        ("Difference (bank − Stripe)", money(review.difference)),
+    )
+    return '<dl class="numbers">' + "".join(f"<div><dt>{name}</dt><dd>{amount}</dd></div>" for name, amount in cells) + "</dl>"
+
+
+def item_table(items, ledger, activity=False):
+    rows = []
+    for i in items:
+        refs = source(i.ref)
+        if not activity:
+            refs += "".join("<br>Activity: " + source(a.ref) for a in ledger.activity[i.id])
+        rows.append(f"""<tr><td>{h(i.created)}</td><td>{h(i.available.date())}</td>
+<td><strong>{h(i.category.title())}</strong><br>{h(i.description)}<br><code>{h(i.id)}</code></td>
+<td>{money(i.gross, h(i.currency))}</td><td>{money(i.fee, h(i.currency))}</td>
+<td>{money(i.net, h(i.currency))}</td><td class="ref">{refs}</td></tr>""")
+    return ("""<div class="table"><table><thead><tr><th>Created (UTC)</th><th>Available (UTC)</th>
+<th>Stripe item</th><th>Gross</th><th>Fee</th><th>Net</th><th>Source evidence</th></tr></thead><tbody>"""
+            + "".join(rows) + "</tbody></table></div>")
+
+
+def tom_card(review):
+    result = ("Matches Tom’s worked example" if review.tom_agrees
+              else "Does not match Tom’s worked example")
+    return f"""<aside class="callout"><strong>{result}</strong>
+<p>Tom recorded 38 charges (£1,920.00), a £45.00 refund and £36.40 in fees, giving £1,838.60.</p>
+<p><a href="/working-paper">Tom’s workbook</a> · <code>{h(TOM_FILE)}</code> ·
+<code>W2 Sales!E6</code> and <code>W5 Queries!F5</code></p></aside>"""
+
+
+def review_page(review, ledger):
+    bank = review.bank
+    issues = ('<aside class="callout alert"><strong>Needs a reviewer</strong><ul>'
+              + "".join(f"<li>{h(issue)}</li>" for issue in review.issues) + "</ul></aside>"
+              if review.issues else "")
+    tom = tom_card(review) if bank.id == WORKED_BANK_ID else ""
+    payout = h(review.items[0].payout) if review.items else "No unique payout selected"
+    alternatives = "".join(
+        f"<details><summary>Other same-date evidence: <code>{h(ident)}</code></summary>"
+        f"{item_table(items, ledger)}</details>" for ident, items in review.candidates
+        if not review.items or ident != review.items[0].payout
+    )
+    items = ""
+    if review.items:
+        first, last = min(i.created for i in review.items), max(i.created for i in review.items)
+        items = f"""<h2>Stripe evidence <span class="muted">· {len(review.items)} rows</span></h2>
+<p>Activity from {first.date()} to {last.date()} (UTC). Stripe’s fee column is deducted from gross.
+The activity export is supporting evidence and is not added to the payout total.</p>{item_table(review.items, ledger)}"""
+    return page(f"Deposit {bank.day}", f"""<p><a href="/">← All payouts</a></p>
+<div class="eyebrow">THAMESIDE BANK → STRIPE</div>
+<h1>Deposit on {bank.day:%d %B %Y}</h1>{badge(review.status)}
+<div class="panel"><p><strong>Bank credit:</strong> {h(bank.description)} · <code>{h(bank.id)}</code><br>{source(bank.ref)}</p>
+<p><strong>Stripe payout:</strong> <code>{payout}</code></p>{breakdown(review)}</div>
+{issues}{tom}{items}{alternatives}""")
+
+
+def dashboard(ledger):
+    groups = []
+    for period, label in (("clients", "Open quarter · Sep–Nov 2026"), ("worked-examples", "Worked quarter · Jun–Aug 2026")):
+        rows = []
+        for review in sorted(ledger.reviews.values(), key=lambda r: r.bank.day, reverse=True):
+            b = review.bank
+            if not b.ref.file.startswith(period + "/"):
+                continue
+            payout = h(review.items[0].payout) if review.items else "—"
+            rows.append(f"""<tr><td><a href="/review?id={h(b.id)}">{b.day:%d %b %Y}</a>
+<br><code>{h(b.id)}</code></td><td>{money(b.credit)}</td><td><code>{payout}</code></td>
+<td>{money(review.difference) if review.difference is not None else "—"}</td>
+<td>{badge(review.status)}</td><td class="ref">{source(b.ref)}</td></tr>""")
+        groups.append(f"""<h2>{label}</h2><div class="table"><table><thead><tr><th>Bank date / ID</th>
+<th>Bank credit</th><th>Stripe payout</th><th>Difference</th><th>Status</th><th>Bank source</th></tr>
+</thead><tbody>{''.join(rows)}</tbody></table></div>""")
+    warnings = "".join("<li>" + h(warning) + "</li>" for warning in ledger.errors)
+    warnings = f'<aside class="callout alert"><strong>Input warnings</strong><ul>{warnings}</ul></aside>' if warnings else ""
+    matched = sum(r.status == "Reconciled" for r in ledger.reviews.values())
+    return page("Payout reconciliation", f"""<div class="eyebrow">LARKHALL COFFEE ROASTERS LTD · 2026</div>
+<h1>Stripe payout reconciliation</h1><p class="intro">Trace a Thameside bank deposit back to its individual Stripe sales, refunds and fees. Open a date to see exactly which rows explain the credit.</p>
+<p class="actions"><a class="button" href="/review?id={WORKED_BANK_ID}">1 · Check Tom’s 3 July example</a>
+<a class="button secondary" href="/review?id={OPEN_BANK_ID}">2 · Review the 16 October deposit</a></p>
+<dl class="numbers"><div><dt>Bank deposits</dt><dd>{len(ledger.reviews)}</dd></div>
+<div><dt>Reconciled</dt><dd>{matched}</dd></div><div><dt>Deposits needing review</dt><dd>{len(ledger.reviews)-matched}</dd></div>
+<div><dt>Stripe activity without a payout</dt><dd><a href="/pending">{len(ledger.pending)} rows</a></dd></div>
+<div><dt>Payouts without a same-date bank credit</dt><dd><a href="/pending#orphans">{len(ledger.orphans)}</a></dd></div></dl>
+{warnings}{''.join(groups)}""")
+
+
+def pending_page(ledger):
+    groups = {}
+    for i in ledger.pending:
+        groups.setdefault((i.available.date(), i.currency), []).append(i)
+    sections = "".join(
+        f"""<h2>Available {day} (UTC) · {len(items)} rows · {money(sum(i.net for i in items), h(currency))} net</h2>
+{item_table(items, ledger, activity=True)}"""
+        for (day, currency), items in groups.items()
+    )
+    orphans = "".join(
+        f"<details><summary><code>{h(ident)}</code></summary>{item_table(items, ledger)}</details>"
+        for ident, items in ledger.orphans.items()
+    )
+    return page("Outstanding evidence", f"""<p><a href="/">← All payouts</a></p>
+<div class="eyebrow">REVIEW QUEUE</div><h1>Outstanding Stripe evidence</h1>
+<p>These activity rows have no payout transaction in the supplied payout exports. An availability date is not a bank settlement date; obtain the next Stripe payout report and bank export before closing these items.</p>
+{sections or '<p>No unlinked activity rows found.</p>'}
+<h2 id="orphans">Payouts without a same-date bank credit</h2>
+{orphans or '<p>No unmatched payout dates found.</p>'}""")
+
+
+def evidence_page(filename, encoding):
+    headers = None
+    body = []
+    try:
+        for ref, row in read_rows(PACK, PACK / filename, encoding):
+            headers = headers or "".join(f"<th>{h(k)}</th>" for k in row)
+            values = "".join(f"<td>{h(v)}</td>" for v in row.values())
+            body.append(f'<tr id="row-{ref.row}"><th scope="row">{ref.row}</th>{values}</tr>')
+    except (OSError, UnicodeError, csv.Error) as exc:
+        body.append(f'<tr><td>Read failed: {h(exc)}</td></tr>')
+    raw = "/raw?" + urlencode({"file": filename})
+    return page("Source evidence", f"""<p><a href="/">← All payouts</a></p>
+<h1>Original CSV evidence</h1><p><code>{h(filename)}</code> · {h(encoding)}</p>
+<p><a href="{h(raw)}">Download unchanged CSV</a>. Row numbers include the header as row 1.</p>
+<div class="table"><table><thead><tr><th>Row</th>{headers or ''}</tr></thead><tbody>{''.join(body)}</tbody></table></div>""")
+
+
+def handler_for(ledger):
+    class Handler(BaseHTTPRequestHandler):
+        def respond(self, body, content_type="text/html; charset=utf-8", attachment=None):
+            data = body.encode("utf-8") if isinstance(body, str) else body
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if attachment:
+                self.send_header("Content-Disposition", f'attachment; filename="{attachment}"')
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            url = urlsplit(self.path)
+            query = parse_qs(url.query)
+            if url.path == "/":
+                self.respond(dashboard(ledger))
+            elif url.path == "/review" and (review := ledger.reviews.get(query.get("id", [""])[0])):
+                self.respond(review_page(review, ledger))
+            elif url.path == "/pending":
+                self.respond(pending_page(ledger))
+            elif url.path == "/style.css":
+                self.respond((ROOT / "style.css").read_bytes(), "text/css; charset=utf-8")
+            elif url.path in {"/source", "/raw", "/working-paper"}:
+                filename = TOM_FILE if url.path == "/working-paper" else query.get("file", [""])[0]
+                if url.path == "/working-paper" or filename in ledger.sources:
+                    path = PACK / filename
+                    if url.path == "/source":
+                        self.respond(evidence_page(filename, ledger.sources[filename]))
+                    elif path.is_file():
+                        self.respond(path.read_bytes(), "application/octet-stream", path.name)
+                    else:
+                        self.send_error(404)
+                else:
+                    self.send_error(404)
+            else:
+                self.send_error(404)
+
+    return Handler
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Review Larkhall's Stripe payouts.")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8000)
+    args = parser.parse_args()
+    ledger = load(PACK)
+    with ThreadingHTTPServer((args.host, args.port), handler_for(ledger)) as server:
+        print(f"Larkhall Close: http://{args.host}:{args.port}", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()
