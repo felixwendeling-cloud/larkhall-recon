@@ -7,6 +7,7 @@ from pathlib import Path
 from secrets import token_urlsafe
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+from incoming import load_incoming, related_messages, review_ids
 from reconcile import OPEN_BANK_ID, TOM_FILE, WORKED_BANK_ID, load, read_rows
 from review_state import Decision, ReviewStore
 
@@ -29,6 +30,11 @@ def money(value, currency="GBP"):
 def source(ref):
     url = "/source?" + urlencode({"file": ref.file}) + f"#row-{ref.row}"
     return f'<a href="{h(url)}">{h(ref.file)} · row {ref.row}</a>'
+
+
+def text_source(ref):
+    url = "/message-source?" + urlencode({"file": ref.file}) + f"#line-{ref.row}"
+    return f'<a href="{h(url)}">{h(ref.file)} · line {ref.row}</a>'
 
 
 def page(title, content):
@@ -100,12 +106,15 @@ def reviewer_form(bank_id, decision, token, error=""):
 <button class="button secondary" name="status" value="flagged">Flag for review</button></div></form></section>"""
 
 
-def review_page(review, ledger, decision, token, error=""):
+def review_page(review, ledger, decision, token, messages, error=""):
     bank = review.bank
     issues = ('<aside class="callout alert"><strong>Needs a reviewer</strong><ul>'
               + "".join(f"<li>{h(issue)}</li>" for issue in review.issues) + "</ul></aside>"
               if review.issues else "")
     tom = tom_card(review) if bank.id == WORKED_BANK_ID else ""
+    related = related_messages(messages, review_ids(review))
+    evidence = ("<ul>" + "".join(f"<li>{h(m.title)} · {text_source(m.ref)}</li>" for m in related) + "</ul>"
+                if related else "<p>No new communication identifies this deposit or its Stripe records.</p>")
     payout = h(review.items[0].payout) if review.items else "No unique payout selected"
     alternatives = "".join(
         f"<details><summary>Other same-date evidence: <code>{h(ident)}</code></summary>"
@@ -123,10 +132,13 @@ The activity export is supporting evidence and is not added to the payout total.
 <h1>Deposit on {bank.day:%d %B %Y}</h1>{badge(review.status)}
 <div class="panel"><p><strong>Bank credit:</strong> {h(bank.description)} · <code>{h(bank.id)}</code><br>{source(bank.ref)}</p>
 <p><strong>Stripe payout:</strong> <code>{payout}</code></p>{breakdown(review)}</div>
-{issues}{tom}{reviewer_form(bank.id, decision, token, error)}{items}{alternatives}""")
+{issues}{tom}{reviewer_form(bank.id, decision, token, error)}
+<details class="panel"><summary>This week’s communications · {len(related)} linked</summary>{evidence}
+<p><a href="/this-week">See all imported communications</a>. Messages never change the calculated amounts.</p></details>
+{items}{alternatives}""")
 
 
-def dashboard(ledger, decisions):
+def dashboard(ledger, decisions, messages):
     groups = []
     for period, label in (("clients", "Open quarter · Sep–Nov 2026"), ("worked-examples", "Worked quarter · Jun–Aug 2026")):
         rows = []
@@ -151,7 +163,8 @@ def dashboard(ledger, decisions):
     return page("Payout reconciliation", f"""<div class="eyebrow">LARKHALL COFFEE ROASTERS LTD · 2026</div>
 <h1>Stripe payout reconciliation</h1><p class="intro">Trace a Thameside bank deposit back to its individual Stripe sales, refunds and fees. Open a date to see exactly which rows explain the credit.</p>
 <p class="actions"><a class="button" href="/review?id={WORKED_BANK_ID}">1 · Check Tom’s 3 July example</a>
-<a class="button secondary" href="/review?id={OPEN_BANK_ID}">2 · Review the 16 October deposit</a></p>
+<a class="button secondary" href="/review?id={OPEN_BANK_ID}">2 · Review the 16 October deposit</a>
+<a class="button secondary" href="/this-week">This week’s evidence ({len(messages)})</a></p>
 <dl class="numbers"><div><dt>Bank deposits</dt><dd>{len(ledger.reviews)}</dd></div>
 <div><dt>Reconciled</dt><dd>{matched}</dd></div><div><dt>Deposits needing review</dt><dd>{len(ledger.reviews)-matched}</dd></div>
 <div><dt>Stripe activity without a payout</dt><dd><a href="/pending">{len(ledger.pending)} rows</a></dd></div>
@@ -159,7 +172,7 @@ def dashboard(ledger, decisions):
 {warnings}{''.join(groups)}""")
 
 
-def pending_page(ledger):
+def pending_page(ledger, messages):
     groups = {}
     for i in ledger.pending:
         groups.setdefault((i.available.date(), i.currency), []).append(i)
@@ -168,16 +181,64 @@ def pending_page(ledger):
 {item_table(items, ledger, activity=True)}"""
         for (day, currency), items in groups.items()
     )
-    orphans = "".join(
-        f"<details><summary><code>{h(ident)}</code></summary>{item_table(items, ledger)}</details>"
-        for ident, items in ledger.orphans.items()
-    )
+    orphans = []
+    for ident, items in ledger.orphans.items():
+        context = related_messages(messages, {ident, *(i.id for i in items)})
+        links = "".join(f"<li>{text_source(m.ref)}</li>" for m in context)
+        orphans.append(f"<details><summary><code>{h(ident)}</code></summary>"
+                       f"<p>This week’s communications: {len(context)} linked.</p><ul>{links}</ul>"
+                       f"{item_table(items, ledger)}</details>")
+    linked = related_messages(messages, {i.id for i in ledger.pending})
+    new = ("<ul>" + "".join(f"<li>{h(m.title)} · {text_source(m.ref)}</li>" for m in linked) + "</ul>"
+           if linked else "<p>None of this week’s communications identifies a pending Stripe item.</p>")
     return page("Outstanding evidence", f"""<p><a href="/">← All payouts</a></p>
 <div class="eyebrow">REVIEW QUEUE</div><h1>Outstanding Stripe evidence</h1>
 <p>These activity rows have no payout transaction in the supplied payout exports. An availability date is not a bank settlement date; obtain the next Stripe payout report and bank export before closing these items.</p>
+<aside class="callout"><strong>This week’s evidence</strong>{new}
+<a href="/this-week">Review imported communications</a>. The missing payout report and bank export are still required.</aside>
 {sections or '<p>No unlinked activity rows found.</p>'}
 <h2 id="orphans">Payouts without a same-date bank credit</h2>
-{orphans or '<p>No unmatched payout dates found.</p>'}""")
+{''.join(orphans) or '<p>No unmatched payout dates found.</p>'}""")
+
+
+def incoming_page(ledger, messages, errors):
+    blocks = []
+    reviews = [(review, review_ids(review)) for review in ledger.reviews.values()]
+    pending = {i.id for i in ledger.pending}
+    orphans = {*ledger.orphans} | {i.id for items in ledger.orphans.values() for i in items}
+    for m in messages:
+        identifiers = m.identifiers
+        targets = [
+            f'<a href="/review?id={h(r.bank.id)}">{r.bank.day:%d %b %Y}</a>'
+            for r, ids in reviews if identifiers & ids
+        ]
+        if identifiers & pending:
+            targets.append('<a href="/pending">Activity without a payout</a>')
+        if identifiers & orphans:
+            targets.append('<a href="/pending#orphans">Payout without a same-date bank credit</a>')
+        impact = ("Context for " + ", ".join(targets) + "; no automatic clearing."
+                  if targets else "No payout or Stripe flag changed. " + h(m.scope))
+        summary = " ".join(m.text.split())
+        excerpt = summary[:260] + ("…" if len(summary) > 260 else "")
+        blocks.append(f"""<article class="panel"><div class="muted">{m.day:%d %b %Y} · {h(m.channel)}</div>
+<h2>{h(m.title)}</h2><p>{h(excerpt)}</p><p><strong>Impact:</strong> {impact}</p>
+<p><code>{h(m.id)}</code><br>{text_source(m.ref)}</p></article>""")
+    warnings = "".join(f'<p class="callout alert">{h(error)}</p>' for error in errors)
+    return page("This week’s evidence", f"""<p><a href="/">← All payouts</a></p>
+<div class="eyebrow">LARKHALL · DECEMBER INTAKE</div><h1>This week’s evidence</h1>
+<p>Email, WhatsApp additions and voice-note transcripts from the pack. The WhatsApp export repeats
+earlier history, so only messages from 1 December onward are included. An exact bank, payout or
+Stripe transaction ID links a message to an item; a message cannot replace the Stripe and bank records.</p>
+<p><a href="/pending">See outstanding Stripe evidence</a></p>{warnings}{''.join(blocks) or '<p>No messages found.</p>'}""")
+
+
+def message_source_page(filename):
+    lines = (PACK / filename).read_text(encoding="utf-8-sig").splitlines()
+    rows = "".join(f'<tr id="line-{n}"><th scope="row">{n}</th><td>{h(line)}</td></tr>'
+                   for n, line in enumerate(lines, 1))
+    return page("Message source", f"""<p><a href="/this-week">← This week’s evidence</a></p>
+<h1>Original communication</h1><p><code>{h(filename)}</code></p>
+<div class="table"><table><thead><tr><th>Line</th><th>Original text</th></tr></thead><tbody>{rows}</tbody></table></div>""")
 
 
 def evidence_page(filename, encoding):
@@ -197,8 +258,9 @@ def evidence_page(filename, encoding):
 <div class="table"><table><thead><tr><th>Row</th>{headers or ''}</tr></thead><tbody>{''.join(body)}</tbody></table></div>""")
 
 
-def handler_for(ledger, store):
+def handler_for(ledger, store, messages, incoming_errors):
     token = token_urlsafe(32)
+    message_files = {m.ref.file for m in messages}
 
     class Handler(BaseHTTPRequestHandler):
         def respond(self, body, content_type="text/html; charset=utf-8", attachment=None, status=200):
@@ -238,7 +300,7 @@ def handler_for(ledger, store):
                 store.save(ident, status, note)
             except ValueError as exc:
                 decision = store.snapshot().get(ident, Decision())
-                self.respond(review_page(review, ledger, decision, token, str(exc)), status=400)
+                self.respond(review_page(review, ledger, decision, token, messages, str(exc)), status=400)
                 return
             self.send_response(303)
             self.send_header("Location", "/review?" + urlencode({"id": ident}) + "#decision")
@@ -248,11 +310,15 @@ def handler_for(ledger, store):
             url = urlsplit(self.path)
             query = parse_qs(url.query)
             if url.path == "/":
-                self.respond(dashboard(ledger, store.snapshot()))
+                self.respond(dashboard(ledger, store.snapshot(), messages))
             elif url.path == "/review" and (review := ledger.reviews.get(query.get("id", [""])[0])):
-                self.respond(review_page(review, ledger, store.snapshot().get(review.bank.id, Decision()), token))
+                self.respond(review_page(review, ledger, store.snapshot().get(review.bank.id, Decision()), token, messages))
             elif url.path == "/pending":
-                self.respond(pending_page(ledger))
+                self.respond(pending_page(ledger, messages))
+            elif url.path == "/this-week":
+                self.respond(incoming_page(ledger, messages, incoming_errors))
+            elif url.path == "/message-source" and (filename := query.get("file", [""])[0]) in message_files:
+                self.respond(message_source_page(filename))
             elif url.path == "/style.css":
                 self.respond((ROOT / "style.css").read_bytes(), "text/css; charset=utf-8")
             elif url.path in {"/source", "/raw", "/working-paper"}:
@@ -280,7 +346,8 @@ def main():
     args = parser.parse_args()
     ledger = load(PACK)
     store = ReviewStore(ROOT / "review_state.json")
-    with ThreadingHTTPServer((args.host, args.port), handler_for(ledger, store)) as server:
+    messages, incoming_errors = load_incoming(PACK)
+    with ThreadingHTTPServer((args.host, args.port), handler_for(ledger, store, messages, incoming_errors)) as server:
         print(f"Larkhall Close: http://{args.host}:{args.port}", flush=True)
         try:
             server.serve_forever()
