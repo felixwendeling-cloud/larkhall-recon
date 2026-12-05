@@ -128,7 +128,11 @@ def review_page(review, ledger, decision, token, messages, error=""):
         items = f"""<h2>Stripe evidence <span class="muted">· {len(review.items)} rows</span></h2>
 <p>Activity from {first.date()} to {last.date()} (UTC). Stripe’s fee column is deducted from gross.
 The activity export is supporting evidence and is not added to the payout total.</p>{item_table(review.items, ledger)}"""
-    return page(f"Deposit {bank.day}", f"""<p><a href="/">← All payouts</a></p>
+    next_step = {
+        WORKED_BANK_ID: f'<a href="/review?id={OPEN_BANK_ID}">Next: open-quarter payout →</a>',
+        OPEN_BANK_ID: '<a href="/pending">Next: outstanding Stripe evidence →</a>',
+    }.get(bank.id, "")
+    return page(f"Deposit {bank.day}", f"""<nav class="review-nav"><a href="/">← All payouts</a>{next_step}</nav>
 <div class="eyebrow">THAMESIDE BANK → STRIPE</div>
 <h1>Deposit on {bank.day:%d %B %Y}</h1>{badge(review.status)}
 <div class="panel"><p><strong>Bank credit:</strong> {h(bank.description)} · <code>{h(bank.id)}</code><br>{source(bank.ref)}</p>
@@ -171,6 +175,17 @@ def dashboard(ledger, decisions, messages):
 <div><dt>Reconciled</dt><dd>{matched}</dd></div><div><dt>Deposits needing review</dt><dd>{len(ledger.reviews)-matched}</dd></div>
 <div><dt>Stripe activity without a payout</dt><dd><a href="/pending">{len(ledger.pending)} rows</a></dd></div>
 <div><dt>Payouts without a same-date bank credit</dt><dd><a href="/pending#orphans">{len(ledger.orphans)}</a></dd></div></dl>
+<details class="panel method"><summary>How it works</summary><ol>
+<li><strong>Start with the bank.</strong> Read positive Thameside Stripe credits in GBP. The bank ID
+points to a physical CSV row (Windows-1252); Stripe reports use UTF-8 and UTC timestamps.</li>
+<li><strong>Match the payout.</strong> Group Stripe items by payout ID, compare effective date
+and net in GBP, and check each row’s gross minus fee against net. Refunds and disputes keep
+their negative gross. The difference is bank credit minus Stripe net.</li>
+<li><strong>Check the evidence.</strong> Compare payout rows with the activity export by transaction ID,
+without counting them twice. Leave missing records, duplicate IDs, disagreements, unexpected dates
+or currencies for review. Human decisions and communications do not change the calculated match.</li>
+</ol><p>See <a href="https://docs.stripe.com/reports/payout-reconciliation">Stripe’s payout reconciliation guide</a>
+and the data pack’s <code>DATA_MAP.md</code> and <code>DATA_DICTIONARY.md</code>.</p></details>
 {warnings}{''.join(groups)}""")
 
 

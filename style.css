@@ -37,6 +37,10 @@ code { overflow-wrap: anywhere; }
 .alert { background: #fff2d4; border-color: #e5c67c; }
 .muted, footer { color: var(--muted); }
 summary { cursor: pointer; padding: .6rem 0; }
+.review-nav { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .5rem 1rem; margin: 1rem 0; }
+.method summary { font-weight: 700; }
+.method ol { max-width: 82ch; }
+.method li + li { margin-top: .45rem; }
 .panel h2 { margin-top: 0; }
 button { cursor: pointer; font: inherit; }
 label { display: block; font-weight: 650; }
